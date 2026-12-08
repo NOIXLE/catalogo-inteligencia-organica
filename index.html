@@ -1,0 +1,56 @@
+<!doctype html>
+<html lang="es-419">
+<head>
+  <meta charset="utf-8">
+  <meta name="viewport" content="width=device-width, initial-scale=1, viewport-fit=cover">
+  <meta name="theme-color" content="#19191b">
+  <title>Libro de arte</title>
+  <link rel="stylesheet" href="style.css">
+  <script src="app.js" defer></script>
+</head>
+<body>
+  <main class="reader" id="reader" aria-label="Visor del libro de arte">
+    <section class="stage" id="stage" aria-label="Páginas del libro">
+      <div class="status" id="status" role="status" aria-live="polite">
+        <span class="spinner" aria-hidden="true"></span>
+        <span id="status-text">Abriendo el libro…</span>
+        <button class="retry" id="retry" type="button" hidden>Intentar de nuevo</button>
+      </div>
+      <div class="book" id="book" hidden>
+        <div id="left-page" class="page slot left" hidden></div>
+        <div id="right-page" class="page slot right" hidden></div>
+        <div id="leaf" class="leaf" aria-hidden="true" hidden>
+          <div id="leaf-front" class="page face front"></div>
+          <div id="leaf-back" class="page face back"></div>
+        </div>
+      </div>
+    </section>
+    <nav class="controls" aria-label="Navegación del libro">
+      <button id="prev" class="nav-button" type="button" aria-label="Página anterior" title="Anterior (flecha izquierda)" disabled>
+        <svg viewBox="0 0 24 24" fill="none" aria-hidden="true"><path d="m14.5 5.5-6.5 6.5 6.5 6.5"/></svg>
+      </button>
+      <div class="position">
+        <output id="page-label" for="progress" aria-live="polite" aria-atomic="true">Abriendo el libro…</output>
+        <input id="progress" class="progress" type="range" min="0" max="1" step="1" value="0" aria-label="Ir a una página" disabled>
+      </div>
+      <button id="next" class="nav-button" type="button" aria-label="Página siguiente" title="Siguiente (flecha derecha)" disabled>
+        <svg viewBox="0 0 24 24" fill="none" aria-hidden="true"><path d="m9.5 5.5 6.5 6.5-6.5 6.5"/></svg>
+      </button>
+      <a id="download-pdf" class="download-button" aria-disabled="true" aria-label="Descargar PDF" title="Descargar el libro en PDF">
+        <svg viewBox="0 0 24 24" fill="none" aria-hidden="true"><path d="M12 3v12m-5-5 5 5 5-5M4 16v4a1 1 0 0 0 1 1h14a1 1 0 0 0 1-1v-4"/></svg>
+        <span>Descargar PDF</span>
+      </a>
+    </nav>
+  </main>
+  <aside class="orientation" id="orientation" hidden aria-label="Recomendación de orientación horizontal">
+    <svg class="rotate-icon" viewBox="0 0 80 80" fill="none" aria-hidden="true">
+      <rect x="25" y="13" width="30" height="54" rx="5" transform="rotate(-35 40 40)"/>
+      <path d="M59 18a26 26 0 0 1 10 24m-8-5 8 7 5-10"/>
+    </svg>
+    <h1>Gira tu dispositivo</h1>
+    <p>Disfruta el libro de arte en posición horizontal para apreciar ambas páginas al mismo tiempo.</p>
+    <button id="continue-portrait" type="button">Continuar en vertical</button>
+  </aside>
+  <noscript>Este visor necesita JavaScript para mostrar el PDF.</noscript>
+</body>
+</html>
