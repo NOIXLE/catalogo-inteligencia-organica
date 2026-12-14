@@ -8,6 +8,9 @@
   --line: #464648;
   --turn-time: 650ms;
   --progress-fill: #d5d1c8;
+  /* Shadow at the fold between the two open pages: 0 = seamless spread
+     (artwork flows across both pages); try .5 to 1 for a soft fold. */
+  --gutter-shadow: 0;
   font-family: system-ui, -apple-system, BlinkMacSystemFont, "Segoe UI", sans-serif;
 }
 * { box-sizing: border-box; }
@@ -58,16 +61,47 @@ button:focus-visible, a:focus-visible, input:focus-visible { outline: 2px solid 
   background: var(--paper); overflow: hidden;
   box-shadow: 0 7px 21px rgba(0,0,0,.24);
 }
-.page img { display: block; width: 100%; height: 100%; object-fit: contain; pointer-events: none; -webkit-user-drag: none; }
+/* "fill", not "contain": the render already has the page's shape, and "contain"
+   would leave a sub-pixel strip of paper at the fold. */
+.page .page-canvas { display: block; width: 100%; height: 100%; object-fit: fill; pointer-events: none; }
 .slot.left { left: 0; }
 .slot.right { left: var(--page-width); }
 .slot { cursor: pointer; }
-/* A small gutter shadow gives the open book depth without masking the art. */
+/* Open spread at rest: one shadow and one sheet of paper behind both pages, so the
+   pages meet without a seam (no page shadow falling across the fold, and no thin
+   dark line where the two page edges meet between screen pixels). */
+.book:not(.turning)[data-view="spread"]::before {
+  content: ""; position: absolute; inset: 0; background: var(--paper);
+  box-shadow: 0 7px 21px rgba(0,0,0,.24);
+}
+.book:not(.turning)[data-view="spread"] .slot { box-shadow: none; }
+/* No hairline at the fold: the browser blends each page's edge pixel with whatever
+   is behind it. So the left image reaches 1px under the right page, and the right
+   page drops its own paper background while its image is showing: that edge then
+   blends with artwork instead of paper. (Measured: no light line at any density.) */
+.book:not(.turning)[data-view="spread"] .slot.left { overflow: visible; }
+.book:not(.turning)[data-view="spread"] .slot.left .page-canvas:not([hidden]) { width: calc(100% + 1px); }
+.book:not(.turning)[data-view="spread"] .slot.right:has(> .page-canvas:not([hidden])) { background: transparent; }
+/* Optional fold shadow, controlled by --gutter-shadow at the top of this file. */
 .book[data-view="spread"] .slot::after {
-  content: ""; position: absolute; inset: 0; pointer-events: none;
+  content: ""; position: absolute; inset: 0; pointer-events: none; opacity: var(--gutter-shadow);
 }
 .book[data-view="spread"] .slot.left::after { background: linear-gradient(to left, rgba(0,0,0,.13), transparent 4%); }
 .book[data-view="spread"] .slot.right::after { background: linear-gradient(to right, rgba(0,0,0,.10), transparent 4%); }
+/* A page still rendering: paper with a small spinner (only if it takes a moment).
+   The spinner only rotates (cheap for the browser), leaving the CPU to the render. */
+.page.loading::before {
+  content: ""; position: absolute; left: 50%; top: 50%; z-index: 1;
+  width: 22px; height: 22px; margin: -11px 0 0 -11px; border-radius: 50%;
+  border: 2px solid rgba(0,0,0,.1); border-top-color: rgba(0,0,0,.42);
+  opacity: 0; animation: spin 850ms linear infinite, appear 200ms 250ms forwards;
+}
+.page.broken::before {
+  content: "No se pudo mostrar esta página"; position: absolute; inset: 0; display: flex;
+  align-items: center; justify-content: center; padding: 16px; text-align: center;
+  color: #77736b; font-size: 13px;
+}
+@keyframes appear { to { opacity: 1; } }
 .leaf {
   position: absolute; top: 0; width: var(--page-width); height: 100%; z-index: 5;
   transform-style: preserve-3d; -webkit-transform-style: preserve-3d;
@@ -89,7 +123,7 @@ button:focus-visible, a:focus-visible, input:focus-visible { outline: 2px solid 
 @keyframes moving-shadow { 0%, 100% { opacity: 0; } 45%, 65% { opacity: 1; } }
 /* Native range control: mouse, touch and keyboard, without another library. */
 .controls {
-  display: grid; grid-template-columns: 44px minmax(0, 1fr) 44px auto auto;
+  display: grid; grid-template-columns: 44px minmax(0, 1fr) 44px auto 44px auto;
   align-items: center; gap: 16px; min-height: 48px;
   width: 100%; max-width: 920px; margin-inline: auto;
 }
@@ -114,7 +148,35 @@ button:focus-visible, a:focus-visible, input:focus-visible { outline: 2px solid 
 .zoom-button:disabled { opacity: .28; cursor: default; }
 .zoom-button:focus-visible { outline-offset: -3px; }
 .zoom-button svg { width: 19px; height: 19px; stroke: currentColor; stroke-width: 1.65; stroke-linecap: round; }
-.position { min-width: 0; display: grid; gap: 0; text-align: center; }
+.fullscreen-button .icon-exit, .fullscreen-button.active .icon-enter { display: none; }
+.fullscreen-button.active .icon-exit { display: block; }
+/* iPhone (no Fullscreen API): immersive mode hides the controls; the button floats. */
+.reader.immersive { grid-template-rows: minmax(0, 1fr); padding: max(4px, env(safe-area-inset-top)) max(4px, env(safe-area-inset-right)) max(4px, env(safe-area-inset-bottom)) max(4px, env(safe-area-inset-left)); }
+.reader.immersive .controls { position: fixed; z-index: 15; top: max(8px, env(safe-area-inset-top)); right: max(8px, env(safe-area-inset-right)); display: block; width: auto; min-height: 0; }
+.reader.immersive .controls > :not(.fullscreen-button) { display: none; }
+.reader.immersive .fullscreen-button { background: rgba(25,25,27,.7); opacity: .75; }
+.position { position: relative; min-width: 0; display: grid; gap: 0; text-align: center; }
+/* Preview of the destination while dragging the slider. */
+.scrub {
+  position: absolute; bottom: calc(100% + 10px); left: 50%; z-index: 12; transform: translateX(-50%);
+  display: grid; gap: 6px; justify-items: center; padding: 8px 8px 6px;
+  border-radius: 8px; background: rgba(38,38,41,.96); box-shadow: 0 8px 24px rgba(0,0,0,.4);
+  pointer-events: none;
+}
+.scrub-pages { display: flex; }
+.scrub canvas { display: block; height: 72px; background: var(--paper); object-fit: contain; }
+.scrub canvas.loading { opacity: .55; }
+#scrub-label { color: var(--text); font-size: 11px; white-space: nowrap; font-variant-numeric: tabular-nums; }
+/* Thin line showing the rest of the book downloading in the background. */
+.load-bar {
+  --loaded: 0; position: absolute; left: 0; right: 0; bottom: 0; height: 2px; z-index: 6;
+  background: rgba(255,255,255,.06); pointer-events: none; transition: opacity 600ms;
+}
+.load-bar::after {
+  content: ""; position: absolute; inset: 0; background: var(--progress-fill); opacity: .55;
+  transform-origin: left center; transform: scaleX(var(--loaded)); transition: transform 300ms;
+}
+.load-bar.done { opacity: 0; }
 #page-label { color: var(--muted); font-size: 11px; letter-spacing: .045em; font-variant-numeric: tabular-nums; white-space: nowrap; overflow: hidden; text-overflow: ellipsis; }
 .progress {
   --fill: 0%; display: block; appearance: none; -webkit-appearance: none;
@@ -130,11 +192,16 @@ button:focus-visible, a:focus-visible, input:focus-visible { outline: 2px solid 
 .progress:active::-webkit-slider-thumb { box-shadow: 0 0 0 7px rgba(213,209,200,.2); }
 .progress:active::-moz-range-thumb { box-shadow: 0 0 0 7px rgba(213,209,200,.2); }
 @media (max-width: 580px), (max-height: 520px) {
-  .controls { grid-template-columns: 40px minmax(0, 1fr) 40px auto 40px; gap: 10px; }
+  .controls { grid-template-columns: 40px minmax(0, 1fr) 40px auto 40px 40px; gap: 8px; }
   .nav-button, .download-button { width: 40px; height: 40px; padding: 0; }
   .zoom-controls { height: 40px; }
   .zoom-button { width: 36px; }
   .download-button span { display: none; }
+}
+/* Very narrow screens: pinch and double tap replace the zoom buttons. */
+@media (max-width: 420px) {
+  .controls { grid-template-columns: 40px minmax(0, 1fr) 40px 40px 40px; }
+  .zoom-controls { display: none; }
 }
 .status { position: absolute; inset: 0; display: flex; flex-direction: column; gap: 14px; align-items: center; justify-content: center; padding: 24px; text-align: center; color: var(--muted); font-size: 14px; }
 .status.error { z-index: 10; background: var(--background); }
@@ -149,11 +216,13 @@ button:focus-visible, a:focus-visible, input:focus-visible { outline: 2px solid 
 .orientation button { font-size: 13px; }
 @media (max-height: 520px) {
   .reader { gap: 4px; padding-top: max(6px, env(safe-area-inset-top)); padding-bottom: max(4px, env(safe-area-inset-bottom)); }
-  .controls { min-height: 40px; gap: 12px; }
+  .controls { min-height: 40px; gap: 10px; }
   .nav-button { width: 40px; height: 40px; }
   .position { gap: 0; }
 }
 @media (prefers-reduced-motion: reduce) {
   *, *::before, *::after { animation-duration: 1ms !important; transition: none !important; }
+  /* Loading states stay still instead of flickering. */
+  .page.loading::before { animation: none !important; opacity: 1; }
 }
 

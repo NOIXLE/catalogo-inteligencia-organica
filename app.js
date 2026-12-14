@@ -4,12 +4,20 @@
 // EDIT THESE VALUES to customize your reader. Hosted: artbook.pdf loads automatically. Local: book-data.js loads automatically.
 const CONFIG = {
   pdf: './artbook.pdf',
+  previews: './previews/',  // Small page images made by preparar-libro.py (optional).
   pdfjsBase: 'https://cdn.jsdelivr.net/npm/pdfjs-dist@4.10.38/',
   turnMs: 650,
+  fastTurnMs: 360,          // Turns requested while another one is still animating.
   rotatePrompt: true,
   maxPixelRatio: 2,
   maxPagePixels: 2400000,
-  cachePages: 8,
+  preloadAhead: 2,          // Spreads prepared ahead, in the reading direction.
+  preloadBehind: 1,         // Spreads kept ready behind.
+  cacheMegapixels: 40,      // Memory budget for rendered pages (about 4 bytes per pixel).
+  parallelRenders: 2,
+  thumbWidth: 320,          // Low-resolution previews: instant placeholders and slider preview.
+  rangeChunkSize: 65536,    // Smallest piece of the PDF requested on demand.
+  backgroundStep: 524288,   // Size of each request while the rest of the book downloads.
   maxZoom: 8,               // Maximum magnification over the fitted size.
   doubleTapZoom: 2.5,       // Zoom level for double tap / double click.
   zoomStep: 1.6,            // Factor for the +/− buttons and keys.
@@ -26,17 +34,25 @@ const ui = {
   prev: $('prev'), next: $('next'), label: $('page-label'), progress: $('progress'),
   status: $('status'), statusText: $('status-text'), retry: $('retry'),
   orientation: $('orientation'), continuePortrait: $('continue-portrait'),
-  download: $('download-pdf'),
+  download: $('download-pdf'), fullscreen: $('fullscreen'),
   layer: $('zoom-layer'), zoomIn: $('zoom-in'), zoomOut: $('zoom-out'), badge: $('zoom-badge'),
+  scrub: $('scrub'), scrubLeft: $('scrub-left'), scrubRight: $('scrub-right'), scrubLabel: $('scrub-label'),
+  loadBar: $('load-bar'),
 };
 const reducedMotion = matchMedia('(prefers-reduced-motion: reduce)');
 const smallPortrait = matchMedia('(orientation: portrait) and (max-width: 700px)');
-let pdf, spreads = [], current = 0, pageRatio = 0.75;
-let pageWidth = 0, pageHeight = 0, busy = true, failed = false, portraitAccepted = false;
+const clamp = (value, min, max) => Math.min(max, Math.max(min, value));
+
+let pdf = null, spreads = [], current = 0, pageRatio = 0.75;
+let pageWidth = 0, pageHeight = 0, failed = false, opening = true, portraitAccepted = false;
+let animating = false, animTarget = null, queued = 0, lastDirection = 1;
 let resizePending = false, resizeTimer;
-let previewPages = null, localData = null, pdfjsPromise = null;
-let previewTarget = null, pendingSeek = null, activeTarget = null, downloadUrl = null;
-const cache = new Map(); // Only nearby rendered pages, not the whole PDF.
+let localData = null, pdfjsPromise = null, loader = null, allDataLoaded = false, backgroundStarted = false;
+let previewTarget = null, pendingSeek = null, downloadUrl = null, scrubbing = false;
+let previews = null, previewsAllRequested = false; // Preview manifest, once verified.
+const previewRequests = new Set();
+let generation = 0; // Increases every time the book is (re)opened.
+const isBusy = () => opening || animating;
 
 // PDF page numbers are 1-based. null = no page; 0 = a virtual blank page.
 // In an odd-length PDF, a virtual blank keeps the final cover on its own.
@@ -69,11 +85,12 @@ function fitBook() {
   const margin = ui.stage.clientWidth < 700 || ui.stage.clientHeight < 520 ? 12 : 28;
   const w = Math.max(1, ui.stage.clientWidth - margin * 2);
   const h = Math.max(1, ui.stage.clientHeight - margin * 2);
-  pageWidth = Math.max(1, Math.min(w / 2, h * pageRatio));
-  pageHeight = pageWidth / pageRatio;
+  // Whole device pixels, so pages are drawn without needless resampling.
+  const dpr = devicePixelRatio || 1;
+  pageWidth = Math.max(1, Math.floor(Math.min(w / 2, h * pageRatio) * dpr) / dpr);
+  pageHeight = Math.round(pageWidth / pageRatio * dpr) / dpr;
   ui.book.style.setProperty('--page-width', `${pageWidth}px`);
   ui.book.style.setProperty('--page-height', `${pageHeight}px`);
-  return renderSize();
 }
 
 function renderSize() {
@@ -83,115 +100,277 @@ function renderSize() {
   return { width: bucket(pageWidth * dpr), height: bucket(pageHeight * dpr) };
 }
 
-function cacheKey(n, size) { return `${n}:${size.width}x${size.height}`; }
+/* ---------- Rendering ----------
+ * Pages are rasterized by a small priority queue: the pages on screen first, then
+ * the spreads around them. Each finished page is kept as a canvas (no image
+ * encoding) and copied into whichever page element shows it, which takes ~1 ms.
+ * A page that is not ready yet shows its best stand-in (another resolution or a
+ * thumbnail) or a loading placeholder, and sharpens in place when it is done. */
+const jobs = new Map();       // key -> render job (pages and thumbnails)
+const thumbs = new Map();     // page number -> small canvas, kept for the whole visit
+const brokenPages = new Set();
+const pdfPagesInUse = new Set(); // Pages whose decoded PDF.js resources may be in memory.
+let running = 0;
 
-// Use PDF.js to rasterize a single page at high DPI into a lossless PNG.
-// Limit decoded pixel count to avoid exhausting mobile memory.
-async function renderPage(n, size) {
-  // The bundled sample has pre-rendered pages for truly offline direct opening.
-  if (previewPages) return previewPages[n - 1];
-  const pdfDocument = pdf;
-  const page = await pdfDocument.getPage(n);
+const pageElements = () => [ui.left, ui.right, ui.front, ui.back];
+const pageKey = (n, size) => `${n}:${size.width}x${size.height}`;
+const focusIndex = () => animTarget ?? current;
+
+function newJob(key, n, kind, width, height, priority) {
+  const job = { key, n, kind, width, height, priority, wanted: true, started: false, done: false, canvas: null, task: null, used: performance.now() };
+  jobs.set(key, job);
+  return job;
+}
+
+function wantPage(n, size, priority) {
+  if (brokenPages.has(n)) return;
+  const key = pageKey(n, size);
+  const job = jobs.get(key) || newJob(key, n, 'page', size.width, size.height, priority);
+  job.wanted = true;
+  job.priority = Math.min(job.priority, priority);
+  job.used = performance.now();
+}
+
+function wantThumb(n, priority) {
+  if (thumbs.has(n) || brokenPages.has(n) || !(n > 0)) return;
+  const key = `t:${n}`;
+  const job = jobs.get(key) || newJob(key, n, 'thumb', CONFIG.thumbWidth, Math.ceil(CONFIG.thumbWidth / pageRatio), priority);
+  job.wanted = true;
+  job.priority = Math.min(job.priority, priority);
+}
+
+// Decide what should be rendered now, based on where the reader is heading.
+function planRenders() {
+  if (!pdf || failed || !spreads.length) return;
+  const size = renderSize();
+  for (const job of jobs.values()) { job.wanted = false; job.priority = Infinity; }
+  const want = (index, priority) => {
+    const spread = spreads[index];
+    if (!spread) return;
+    for (const n of [spread.left, spread.right]) {
+      if (!(n > 0)) continue;
+      wantPage(n, size, priority);
+      // Until the sharp render is ready, its small preview stands in for it.
+      if (previews && !bestSource(n)) requestPreview(n, priority < 1);
+    }
+  };
+  const focus = focusIndex(), dir = lastDirection;
+  want(focus, 0);
+  if (animating) want(current, 0.5); // Still visible while the sheet turns.
+  for (let k = 1; k <= CONFIG.preloadAhead; k++) want(focus + dir * k, k);
+  for (let k = 1; k <= CONFIG.preloadBehind; k++) want(focus - dir * k, k + 0.5);
+  if (scrubbing && previewTarget !== null) wantScrubThumbs(previewTarget);
+  for (const [key, job] of jobs) if (!job.wanted && !job.started) jobs.delete(key);
+  releaseHiddenPages();
+  pump();
+}
+
+function pump() {
+  if (!pdf || failed) return;
+  for (;;) {
+    let best = null, visiblePending = false;
+    for (const job of jobs.values()) {
+      if (job.done || !job.wanted) continue;
+      if (job.priority < 1) visiblePending = true;
+      if (!job.started && (!best || job.priority < best.priority)) best = job;
+    }
+    // Once the pages on screen are done, the rest of the book may start downloading.
+    if (!visiblePending && !backgroundStarted && !opening) startBackground();
+    if (running >= CONFIG.parallelRenders) return;
+    // Pages on screen come first: nothing else competes with them for network or CPU.
+    if (best && visiblePending && best.priority >= 1) return;
+    if (!best) {
+      if (running === 0 && queueIdleThumb()) continue;
+      return;
+    }
+    start(best);
+  }
+}
+
+// With the whole book downloaded, make thumbnails for pages not visited yet,
+// one at a time, nearest first. They make slider previews and far jumps instant.
+function queueIdleThumb() {
+  if (previews) return false; // The preview images already serve as thumbnails.
+  if (!allDataLoaded || scrubbing || !spreads.length) return false;
+  const total = pdf.numPages, spread = spreads[focusIndex()];
+  const center = spread.right > 0 ? spread.right : spread.left > 0 ? spread.left : 1;
+  for (let d = 0; d < total; d++) {
+    for (const n of [center + d, center - d - 1]) {
+      if (n >= 1 && n <= total && !thumbs.has(n) && !brokenPages.has(n) && !jobs.has(`t:${n}`)) {
+        wantThumb(n, 100);
+        return true;
+      }
+    }
+  }
+  return false;
+}
+
+async function start(job) {
+  const gen = generation, doc = pdf;
+  job.started = true; running++;
+  try {
+    const canvas = await rasterize(doc, job);
+    if (gen !== generation) { canvas.width = canvas.height = 0; return; }
+    job.canvas = canvas; job.done = true; job.used = performance.now();
+    if (job.kind === 'thumb') {
+      jobs.delete(job.key);
+      thumbs.set(job.n, canvas);
+    } else {
+      makeThumb(job.n, canvas);
+    }
+    onPageReady(job.n);
+  } catch (error) {
+    if (gen !== generation) return;
+    jobs.delete(job.key);
+    if (error && error.name === 'RenderingCancelledException') return;
+    console.error(error);
+    if (!failed) {
+      brokenPages.add(job.n);
+      onPageReady(job.n);
+    }
+  } finally {
+    if (gen === generation) {
+      running--;
+      trimCache();
+      releaseHiddenPages();
+      pump();
+    }
+  }
+}
+
+async function rasterize(doc, job) {
+  const page = await doc.getPage(job.n);
+  pdfPagesInUse.add(job.n);
   const original = page.getViewport({ scale: 1 });
+  // Limit decoded pixel count to avoid exhausting mobile memory.
   const scale = Math.min(
-    size.width / original.width,
-    size.height / original.height,
+    job.width / original.width,
+    job.height / original.height,
     Math.sqrt(CONFIG.maxPagePixels / (original.width * original.height))
   );
   const viewport = page.getViewport({ scale });
   const canvas = document.createElement('canvas');
-  canvas.width = Math.max(1, Math.ceil(viewport.width));
-  canvas.height = Math.max(1, Math.ceil(viewport.height));
+  canvas.width = Math.max(1, Math.round(viewport.width));
+  canvas.height = Math.max(1, Math.round(viewport.height));
+  // Stretch the page (by under a pixel) to fill the canvas exactly. Otherwise the
+  // last column is only partly covered and shows as a light line at the fold.
+  const fill = [canvas.width / viewport.width, 0, 0, canvas.height / viewport.height, 0, 0];
+  job.task = page.render({ canvasContext: canvas.getContext('2d', { alpha: false }), viewport, transform: fill, background: '#ffffff' });
   try {
-    await page.render({
-      canvasContext: canvas.getContext('2d', { alpha: false }), viewport,
-      background: '#ffffff',
-    }).promise;
-    const blob = await new Promise((resolve, reject) => {
-      canvas.toBlob(result => result ? resolve(result) : reject(new Error('No se pudo renderizar la página')), 'image/png');
-    });
-    const url = URL.createObjectURL(blob);
-    const image = new Image();
-    image.src = url;
-    try {
-      if (image.decode) await image.decode();
-      else await new Promise((resolve, reject) => {
-        if (image.complete) return image.naturalWidth ? resolve() : reject(new Error('No se pudo mostrar la imagen de la página'));
-        image.onload = resolve; image.onerror = reject;
-      });
-    } catch (error) { URL.revokeObjectURL(url); throw error; }
-    return url;
-  } finally {
+    await job.task.promise;
+  } catch (error) {
     canvas.width = canvas.height = 0;
+    throw error;
+  } finally {
+    job.task = null;
   }
+  return canvas;
 }
 
-function getImage(n, size) {
-  const key = cacheKey(n, size);
-  if (cache.has(key)) {
-    const entry = cache.get(key);
-    cache.delete(key); cache.set(key, entry); // LRU ordering
-    return entry.promise;
-  }
-  const entry = { url: null, promise: null };
-  entry.promise = renderPage(n, size).then(url => {
-    if (cache.get(key) !== entry) {
-      URL.revokeObjectURL(url);
-      throw new Error('El documento cambió');
-    }
-    entry.url = url;
-    return url;
-  }).catch(error => { if (cache.get(key) === entry) cache.delete(key); throw error; });
-  cache.set(key, entry);
-  return entry.promise;
+function makeThumb(n, source) {
+  if (thumbs.has(n)) return;
+  const thumb = document.createElement('canvas');
+  thumb.width = CONFIG.thumbWidth;
+  thumb.height = Math.max(1, Math.round(CONFIG.thumbWidth * source.height / source.width));
+  const ctx = thumb.getContext('2d', { alpha: false });
+  ctx.imageSmoothingQuality = 'high';
+  ctx.drawImage(source, 0, 0, thumb.width, thumb.height);
+  thumbs.set(n, thumb);
 }
 
+// Keep rendered pages within the memory budget, dropping the least recently used.
 function trimCache() {
-  // Preserve URLs currently displayed, plus any in-flight renders.
-  const visible = new Set([...ui.book.querySelectorAll('img')].map(img => img.src));
-  for (const [key, entry] of cache) {
-    if (cache.size <= CONFIG.cachePages) break;
-    if (!entry.url || visible.has(entry.url)) continue;
-    URL.revokeObjectURL(entry.url);
-    cache.delete(key);
+  const budget = CONFIG.cacheMegapixels * 1e6;
+  const done = [...jobs.values()].filter(job => job.done && job.kind === 'page');
+  let total = done.reduce((sum, job) => sum + job.canvas.width * job.canvas.height, 0);
+  if (total <= budget) return;
+  done.sort((a, b) => a.used - b.used);
+  for (const job of done) {
+    if (total <= budget) break;
+    if (job.wanted) continue;
+    total -= job.canvas.width * job.canvas.height;
+    job.canvas.width = job.canvas.height = 0;
+    jobs.delete(job.key);
   }
 }
 
-async function loadImages(numbers, size) {
-  const pages = [...new Set(numbers.filter(n => n > 0))];
-  return new Map(await Promise.all(pages.map(async n => [n, await getImage(n, size)])));
+// Let PDF.js free decoded images of pages that are no longer on screen.
+function releaseHiddenPages() {
+  if (!pdf) return;
+  const shown = new Set(pageElements().map(el => Number(el.dataset.page)).filter(n => n > 0));
+  for (const n of pdfPagesInUse) {
+    if (shown.has(n)) continue;
+    if ([...jobs.values()].some(job => job.n === n && job.started && !job.done)) continue;
+    pdfPagesInUse.delete(n);
+    pdf.getPage(n).then(page => page.cleanup()).catch(() => {});
+  }
 }
 
-// Keep one spread on either side ready, loading sequentially to limit memory.
-let preloadGeneration = 0;
-async function preload() {
-  const generation = ++preloadGeneration;
-  const size = renderSize();
-  const nearby = [spreads[current + 1], spreads[current - 1]].filter(Boolean);
-  for (const spread of nearby) {
-    for (const n of [spread.left, spread.right]) {
-      if (generation !== preloadGeneration || busy || failed) return;
-      if (n > 0) {
-        try { await getImage(n, size); } catch (_) { /* A later turn can retry. */ }
-        // Avoid eviction while a foreground turn is collecting images.
-        if (!busy && generation === preloadGeneration) trimCache();
-      }
+function onPageReady(n) {
+  for (const el of pageElements()) if (Number(el.dataset.page) === n) drawBest(el, n);
+  if (zoomed() && (Number(ui.left.dataset.page) === n || Number(ui.right.dataset.page) === n)) scheduleDetail();
+  refreshScrub();
+}
+
+// The sharpest version of a page available right now.
+function bestSource(n) {
+  const exact = jobs.get(pageKey(n, renderSize()));
+  if (exact && exact.done) return { canvas: exact.canvas, id: exact.key, sharp: true, job: exact };
+  let other = null;
+  for (const job of jobs.values()) {
+    if (job.done && job.kind === 'page' && job.n === n && (!other || job.canvas.width > other.canvas.width)) other = job;
+  }
+  if (other) return { canvas: other.canvas, id: other.key, sharp: false, job: other };
+  const thumb = thumbs.get(n);
+  return thumb ? { canvas: thumb, id: `t:${n}`, sharp: false } : null;
+}
+
+function displayCanvas(element) {
+  let canvas = element.querySelector('.page-canvas');
+  if (!canvas) {
+    canvas = document.createElement('canvas');
+    canvas.className = 'page-canvas';
+    element.prepend(canvas);
+  }
+  return canvas;
+}
+
+function drawBest(element, n) {
+  const source = bestSource(n);
+  const canvas = displayCanvas(element);
+  if (source) {
+    if (source.job) source.job.used = performance.now();
+    if (canvas.dataset.src !== source.id) {
+      canvas.width = source.canvas.width;
+      canvas.height = source.canvas.height;
+      canvas.getContext('2d', { alpha: false }).drawImage(source.canvas, 0, 0);
+      canvas.dataset.src = source.id;
     }
+    canvas.hidden = false;
+  } else {
+    canvas.hidden = true;
+    canvas.dataset.src = '';
   }
+  const broken = !source && brokenPages.has(n);
+  element.classList.toggle('loading', !source && !broken);
+  element.classList.toggle('broken', broken);
 }
 
-function paint(element, n, images) {
-  element.replaceChildren();
+function paint(element, n) {
+  const key = n > 0 ? String(n) : '';
+  if (element.dataset.page !== key) removeDetail(element);
+  element.dataset.page = key;
   element.hidden = n === null;
-  element.dataset.page = n > 0 ? String(n) : '';
-  if (n === null) { element.removeAttribute('aria-label'); return; }
-  element.setAttribute('aria-label', n === 0 ? 'Página en blanco' : `Página ${n}`);
-  if (n === 0) return;
-  const img = document.createElement('img');
-  img.alt = `Página ${n} del PDF`;
-  img.draggable = false;
-  img.src = images.get(n);
-  element.append(img);
+  element.classList.remove('loading', 'broken');
+  if (!(n > 0)) {
+    const canvas = element.querySelector('.page-canvas');
+    if (canvas) { canvas.hidden = true; canvas.dataset.src = ''; canvas.width = canvas.height = 0; }
+    if (n === null) element.removeAttribute('aria-label');
+    else element.setAttribute('aria-label', 'Página en blanco');
+    return;
+  }
+  element.setAttribute('aria-label', `Página ${n}`);
+  drawBest(element, n);
 }
 
 function setView(spread) {
@@ -201,17 +380,18 @@ function setView(spread) {
   ui.book.style.setProperty('--shift', `calc(var(--page-width) * ${shift})`);
 }
 
-function showSpread(spread, images) {
+function showSpread(spread) {
   ui.book.classList.remove('turning');
   ui.leaf.hidden = true;
   ui.leaf.className = 'leaf';
-  ui.front.replaceChildren(); ui.back.replaceChildren();
-  paint(ui.left, spread.left, images);
-  paint(ui.right, spread.right, images);
+  paint(ui.front, null); paint(ui.back, null);
+  paint(ui.left, spread.left);
+  paint(ui.right, spread.right);
   setView(spread);
   ui.book.hidden = false;
 }
 
+/* ---------- Navigation ---------- */
 function pageLabel(index) {
   const spread = spreads[index];
   const numbers = [spread.left, spread.right].filter(n => n > 0);
@@ -219,48 +399,55 @@ function pageLabel(index) {
   return `${prefix}${numbers.join('–')} de ${pdf.numPages}`;
 }
 
+// Where the reader is heading, counting turns queued during an animation.
+function heading() {
+  if (animTarget === null) return current;
+  return clamp(animTarget + queued, 0, spreads.length - 1);
+}
+
 function updateControls() {
-  ui.prev.disabled = busy || failed || current === 0;
-  ui.next.disabled = busy || failed || current >= spreads.length - 1;
-  ui.progress.disabled = failed || !pdf || spreads.length <= 1;
+  const ready = !!pdf && !failed && spreads.length > 0 && !opening;
+  const last = spreads.length - 1, index = heading();
+  ui.prev.disabled = !ready || index <= 0;
+  ui.next.disabled = !ready || index >= last;
+  ui.progress.disabled = !ready || spreads.length <= 1;
   updateZoomControls();
-  if (!pdf || !spreads.length || failed) return;
-  const index = previewTarget ?? pendingSeek ?? activeTarget ?? current;
-  const last = spreads.length - 1;
-  const label = pageLabel(index);
+  if (!ready) return;
+  const shown = previewTarget ?? pendingSeek ?? index;
+  const label = pageLabel(shown);
   ui.progress.max = String(Math.max(1, last));
-  ui.progress.value = String(index);
-  ui.progress.style.setProperty('--fill', `${last ? index / last * 100 : 100}%`);
+  ui.progress.value = String(shown);
+  ui.progress.style.setProperty('--fill', `${last ? shown / last * 100 : 100}%`);
   ui.progress.setAttribute('aria-valuetext', label);
   ui.label.textContent = label;
   ui.label.title = label;
 }
 
 // Dragging previews the destination. Releasing jumps directly to that spread.
-// Keep only the latest requested destination if rendering is already underway.
 function requestSeek(index) {
   previewTarget = null;
   if (failed || !pdf || !spreads.length) return;
-  pendingSeek = Math.max(0, Math.min(spreads.length - 1, index));
+  pendingSeek = clamp(index, 0, spreads.length - 1);
+  queued = 0;
   updateControls();
-  if (!busy) settleNavigation();
+  if (!animating) settleNavigation();
 }
 
 function settleNavigation() {
-  if (busy || failed) return;
-  if (resizePending) { refreshSize(); return; }
-  if (!ui.orientation.hidden) return;
+  if (isBusy() || failed) return;
+  if (resizePending) refreshSize();
+  if (!ui.orientation.hidden) { planRenders(); return; }
   if (pendingSeek !== null) {
     const target = pendingSeek;
     pendingSeek = null;
     if (target !== current) { goTo(target, false); return; }
-    updateControls();
   }
-  preload();
+  updateControls();
+  planRenders();
 }
 
 // Wait for the real CSS animation, with a timeout for background tabs.
-function waitForTurn() {
+function waitForTurn(ms) {
   return new Promise(resolve => {
     let timer;
     const done = event => {
@@ -270,82 +457,86 @@ function waitForTurn() {
       resolve();
     };
     ui.leaf.addEventListener('animationend', done);
-    timer = setTimeout(done, CONFIG.turnMs + 150);
+    timer = setTimeout(done, ms + 150);
   });
 }
 
+// A turn requested during an animation is queued and plays right after it.
 function turn(direction) {
-  if (busy || failed) return;
+  if (failed || opening || !spreads.length || !ui.orientation.hidden) return;
   previewTarget = null;
+  const goal = heading() + direction;
+  if (goal < 0 || goal >= spreads.length) return;
+  if (animating) { queued += direction; updateControls(); return; }
   goTo(current + direction, true);
 }
 
-async function goTo(target, animate) {
-  const direction = target - current;
-  if (busy || failed || target === current || target < 0 || target >= spreads.length || !ui.orientation.hidden) return;
+// The page turns immediately: pages still rendering show a placeholder.
+function goTo(target, animate, fast = false) {
+  if (failed || isBusy() || target === current || target < 0 || target >= spreads.length || !ui.orientation.hidden) return;
   clearTimeout(tapTimer);
   resetZoom(false); // Every new spread starts at the fitted size.
-  activeTarget = target;
-  busy = true; ++preloadGeneration; updateControls();
+  const direction = target > current ? 1 : -1;
+  lastDirection = direction;
   const from = spreads[current], to = spreads[target];
-  try {
-    const flip = animate && Math.abs(direction) === 1 && !reducedMotion.matches;
-    const numbers = flip ? [from.left, from.right, to.left, to.right] : [to.left, to.right];
-    const images = await loadImages(numbers, renderSize());
-    if (flip) {
-      // The moving sheet has two different PDF pages on its front and back.
-      if (direction > 0) {
-        paint(ui.left, from.left, images); paint(ui.right, to.right, images);
-        paint(ui.front, from.right, images); paint(ui.back, to.left, images);
-        ui.leaf.className = 'leaf forward';
-      } else {
-        paint(ui.left, to.left, images); paint(ui.right, from.right, images);
-        paint(ui.front, from.left, images); paint(ui.back, to.right, images);
-        ui.leaf.className = 'leaf backward';
-      }
-      ui.leaf.hidden = false;
-      ui.book.classList.add('turning');
-      void ui.book.offsetWidth; // Commit the starting position before animating.
-      const animation = waitForTurn();
-      setView(to);
-      ui.leaf.classList.add('flipping');
-      await animation;
-    }
+  const flip = animate && Math.abs(target - current) === 1 && !reducedMotion.matches;
+  if (!flip) {
     current = target;
-    showSpread(to, images);
-    setStatus('');
-  } catch (error) {
-    console.error(error);
-    failed = true;
-    setStatus('No se pudo mostrar una página del PDF. Intenta abrir el libro de nuevo.', true);
-  } finally {
-    activeTarget = null; busy = false; updateControls(); trimCache();
+    showSpread(to);
     settleNavigation();
+    return;
   }
+  animating = true; animTarget = target;
+  // The moving sheet has two different PDF pages on its front and back.
+  if (direction > 0) {
+    paint(ui.left, from.left); paint(ui.right, to.right);
+    paint(ui.front, from.right); paint(ui.back, to.left);
+    ui.leaf.className = 'leaf forward';
+  } else {
+    paint(ui.left, to.left); paint(ui.right, from.right);
+    paint(ui.front, from.left); paint(ui.back, to.right);
+    ui.leaf.className = 'leaf backward';
+  }
+  planRenders();
+  updateControls();
+  const ms = fast ? CONFIG.fastTurnMs : CONFIG.turnMs;
+  ui.book.style.setProperty('--turn-time', `${ms}ms`);
+  ui.leaf.hidden = false;
+  ui.book.classList.add('turning');
+  void ui.book.offsetWidth; // Commit the starting position before animating.
+  const animation = waitForTurn(ms);
+  setView(to);
+  ui.leaf.classList.add('flipping');
+  const gen = generation;
+  animation.then(() => {
+    if (gen !== generation) return;
+    current = target;
+    animating = false; animTarget = null;
+    showSpread(to);
+    if (queued !== 0 && pendingSeek === null && !failed) {
+      const step = Math.sign(queued);
+      queued -= step;
+      const next = current + step;
+      if (next >= 0 && next < spreads.length) { goTo(next, true, true); return; }
+    }
+    queued = 0;
+    updateControls();
+    settleNavigation();
+  });
 }
 
-async function refreshSize() {
-  if (!pdf || failed) return;
-  if (busy) { resizePending = true; return; }
-  resizePending = false; busy = true; ++preloadGeneration;
+// Resizing never blocks: the current renders are shown scaled until sharp ones are ready.
+function refreshSize() {
+  if (!pdf || failed || opening) return;
+  if (animating) { resizePending = true; return; }
+  resizePending = false;
   stopMotion(); clearDetail();
-  updateControls();
-  try {
-    const spread = spreads[current];
-    const size = fitBook();
-    const images = await loadImages([spread.left, spread.right], size);
-    showSpread(spread, images);
-    // Keep the zoom level across viewport changes, within the new bounds.
-    applyZoom(zoom);
-  } catch (error) {
-    console.error(error);
-    failed = true;
-    setStatus('No se pudo ajustar el tamaño del libro. Intenta abrirlo de nuevo.', true);
-  } finally {
-    busy = false; updateControls(); trimCache();
-    if (zoomed()) scheduleDetail();
-    settleNavigation();
-  }
+  fitBook();
+  showSpread(spreads[current]);
+  applyZoom(zoom); // Keep the zoom level across viewport changes, within the new bounds.
+  planRenders();
+  if (zoomed()) scheduleDetail();
+  refreshScrub();
 }
 
 function onResize() {
@@ -356,16 +547,189 @@ function onResize() {
   resizeTimer = setTimeout(refreshSize, 140);
 }
 
+/* ---------- Slider preview ---------- */
+function wantScrubThumbs(index) {
+  const spread = spreads[index];
+  if (!spread) return;
+  for (const n of [spread.left, spread.right]) {
+    if (!(n > 0)) continue;
+    if (previews) requestPreview(n, true); else wantThumb(n, 20);
+  }
+}
+
+/* ---------- Preview images ----------
+ * preparar-libro.py saves a ~15 KB image of every page plus previews.json, which
+ * records the exact size of the PDF it was made from. When that matches the
+ * published PDF, the book appears with its cover before PDF.js has even loaded,
+ * and any page not rendered yet shows its preview instead of a blank page. The
+ * sharp page always comes from the PDF and replaces the preview in place. */
+async function loadPreviewManifest() {
+  if (LOCAL || !CONFIG.previews) return null;
+  try {
+    const response = await fetch(new URL('previews.json', new URL(CONFIG.previews, location.href)));
+    if (!response.ok) return null;
+    const m = await response.json();
+    const valid = m && m.pages > 0 && m.width > 0 && m.height > 0 && m.pdfBytes > 0 && typeof m.file === 'string';
+    return valid ? m : null;
+  } catch (_) {
+    return null;
+  }
+}
+
+function previewUrl(n) {
+  return new URL(previews.file.replace('{n}', String(n)), new URL(CONFIG.previews, location.href)).href;
+}
+
+function requestPreview(n, high = false) {
+  if (!previews || !(n > 0) || n > previews.pages || thumbs.has(n) || previewRequests.has(n)) return;
+  previewRequests.add(n);
+  const gen = generation;
+  const image = new Image();
+  image.decoding = 'async';
+  if (high) image.fetchPriority = 'high';
+  image.src = previewUrl(n);
+  image.decode().then(() => createImageBitmap(image)).then(bitmap => {
+    if (gen !== generation || thumbs.has(n)) { bitmap.close(); return; }
+    thumbs.set(n, bitmap);
+    onPageReady(n);
+  }).catch(() => { /* No preview for this page: the placeholder stays until it renders. */ });
+}
+
+// All previews, for instant slider previews and far jumps (about 15 KB each).
+function requestAllPreviews() {
+  if (!previews || previewsAllRequested) return;
+  previewsAllRequested = true;
+  for (let n = 1; n <= previews.pages; n++) requestPreview(n);
+}
+
+async function showEarlyPreview(gen, manifestPromise, sizePromise) {
+  const [manifest, bytes] = await Promise.all([manifestPromise, sizePromise]);
+  if (gen !== generation || failed || !manifest || !bytes) return;
+  if (manifest.pdfBytes !== bytes) {
+    console.info('Las vistas previas no corresponden a este PDF; ejecuta preparar-libro.py para actualizarlas.');
+    return;
+  }
+  if (pdf && pdf.numPages !== manifest.pages) return;
+  previews = manifest;
+  if (pdf) { planRenders(); return; } // PDF.js was quicker; previews still help as placeholders.
+  // Show the book right away with its cover preview; the cover sharpens once rendered.
+  pageRatio = manifest.width / manifest.height;
+  spreads = buildSpreads(manifest.pages);
+  fitBook();
+  requestPreview(1, true);
+  showSpread(spreads[0]);
+  setStatus('');
+}
+
+function drawScrubPage(canvas, n) {
+  canvas.hidden = n === null;
+  if (n === null) return;
+  canvas.style.width = `${Math.round(canvas.offsetHeight * pageRatio)}px`;
+  const thumb = n > 0 ? thumbs.get(n) : null;
+  const id = thumb ? `t:${n}` : n > 0 ? `wait:${n}` : 'blank';
+  canvas.classList.toggle('loading', n > 0 && !thumb);
+  if (canvas.dataset.src === id) return;
+  canvas.dataset.src = id;
+  if (thumb) {
+    canvas.width = thumb.width; canvas.height = thumb.height;
+    canvas.getContext('2d', { alpha: false }).drawImage(thumb, 0, 0);
+  } else {
+    canvas.width = 4; canvas.height = 3; // Paper colour comes from CSS.
+    canvas.getContext('2d').clearRect(0, 0, 4, 3);
+  }
+}
+
+function showScrub(index) {
+  const spread = spreads[index];
+  if (!spread) return;
+  ui.scrub.hidden = false;
+  drawScrubPage(ui.scrubLeft, spread.left);
+  drawScrubPage(ui.scrubRight, spread.right);
+  ui.scrubLabel.textContent = pageLabel(index);
+  const last = spreads.length - 1, thumbPx = 15;
+  const x = ui.progress.offsetLeft + thumbPx / 2 + (last ? index / last : 0) * (ui.progress.offsetWidth - thumbPx);
+  const half = ui.scrub.offsetWidth / 2, room = ui.scrub.parentElement.clientWidth;
+  ui.scrub.style.left = `${room > half * 2 ? clamp(x, half, room - half) : room / 2}px`;
+  wantScrubThumbs(index);
+  pump();
+}
+
+function hideScrub() {
+  scrubbing = false;
+  ui.scrub.hidden = true;
+}
+
+function refreshScrub() {
+  if (!ui.scrub.hidden && previewTarget !== null) showScrub(previewTarget);
+}
+
+/* ---------- Background download indicator ---------- */
+let loadBarTimer = 0;
+function setLoadProgress(fraction) {
+  clearTimeout(loadBarTimer);
+  if (fraction === null) { ui.loadBar.hidden = true; return; }
+  ui.loadBar.hidden = false;
+  ui.loadBar.classList.toggle('done', fraction >= 1);
+  ui.loadBar.style.setProperty('--loaded', String(clamp(fraction, 0, 1)));
+  ui.loadBar.title = fraction >= 1 ? 'Libro descargado' : `Descargando el libro: ${Math.round(fraction * 100)} %`;
+  if (fraction >= 1) loadBarTimer = setTimeout(() => { ui.loadBar.hidden = true; }, 900);
+}
+
+/* ---------- Fullscreen ----------
+ * Uses the Fullscreen API where it exists (desktop, Android, iPad). iPhone Safari
+ * only allows fullscreen video, so there the button switches to an immersive mode
+ * that hides the controls and gives the whole screen to the book. */
+const rootElement = document.documentElement;
+const nativeFullscreen = !!(rootElement.requestFullscreen || rootElement.webkitRequestFullscreen)
+  && !!(document.fullscreenEnabled || document.webkitFullscreenEnabled);
+
+function fullscreenActive() { return !!(document.fullscreenElement || document.webkitFullscreenElement); }
+function immersiveActive() { return ui.reader.classList.contains('immersive'); }
+
+function setImmersive(on) {
+  ui.reader.classList.toggle('immersive', on);
+  updateFullscreenButton();
+  onResize();
+}
+
+function toggleFullscreen() {
+  if (immersiveActive()) { setImmersive(false); return; }
+  if (!nativeFullscreen) { setImmersive(true); return; }
+  if (fullscreenActive()) {
+    (document.exitFullscreen || document.webkitExitFullscreen).call(document);
+    return;
+  }
+  const request = rootElement.requestFullscreen || rootElement.webkitRequestFullscreen;
+  const result = request.call(rootElement, { navigationUI: 'hide' });
+  if (result && result.catch) result.catch(() => setImmersive(true));
+}
+
+function updateFullscreenButton() {
+  const on = fullscreenActive() || immersiveActive();
+  const label = on ? 'Salir de pantalla completa' : 'Pantalla completa';
+  ui.fullscreen.classList.toggle('active', on);
+  ui.fullscreen.setAttribute('aria-pressed', String(on));
+  ui.fullscreen.setAttribute('aria-label', label);
+  ui.fullscreen.title = `${label} (F)`;
+}
+
+/* ---------- Events ---------- */
 ui.prev.addEventListener('click', () => turn(-1));
 ui.next.addEventListener('click', () => turn(1));
 ui.retry.addEventListener('click', openBook);
+ui.fullscreen.addEventListener('click', toggleFullscreen);
+document.addEventListener('fullscreenchange', updateFullscreenButton);
+document.addEventListener('webkitfullscreenchange', updateFullscreenButton);
+ui.progress.addEventListener('pointerdown', () => { if (!ui.progress.disabled) scrubbing = true; });
 ui.progress.addEventListener('input', () => {
   previewTarget = Number(ui.progress.value);
   updateControls();
+  if (scrubbing) showScrub(previewTarget);
 });
-ui.progress.addEventListener('change', () => requestSeek(Number(ui.progress.value)));
-ui.progress.addEventListener('pointercancel', () => { previewTarget = null; updateControls(); });
+ui.progress.addEventListener('change', () => { hideScrub(); requestSeek(Number(ui.progress.value)); });
+ui.progress.addEventListener('pointercancel', () => { hideScrub(); previewTarget = null; updateControls(); });
 ui.progress.addEventListener('pointerup', () => {
+  hideScrub();
   // If the value returns to its starting point, the browser may omit change.
   setTimeout(() => { if (previewTarget !== null) { previewTarget = null; updateControls(); } }, 0);
 });
@@ -379,6 +743,8 @@ window.addEventListener('keydown', event => {
   if (key === '+' || key === '=') { event.preventDefault(); zoomStep(CONFIG.zoomStep); return; }
   if (key === '-' || key === '_') { event.preventDefault(); zoomStep(1 / CONFIG.zoomStep); return; }
   if (key === '0' || (key === 'Escape' && zoomed())) { event.preventDefault(); resetZoom(true); return; }
+  if (key === 'Escape' && immersiveActive()) { event.preventDefault(); setImmersive(false); return; }
+  if (key === 'f' || key === 'F') { event.preventDefault(); toggleFullscreen(); return; }
   if (event.shiftKey) return;
   // Zoomed: arrows move around the artwork. Fitted: left/right turn pages.
   const pan = { ArrowLeft: [1, 0], ArrowRight: [-1, 0], ArrowUp: [0, 1], ArrowDown: [0, -1] }[key];
@@ -402,10 +768,9 @@ const pointers = new Map();
 let touch = null, pinch = null, safariGesture = null, lastTap = null;
 let tapTimer = 0, motionFrame = 0, badgeTimer = 0, detailTimer = 0, detailGeneration = 0;
 const detailTasks = new Set();
-const clamp = (value, min, max) => Math.min(max, Math.max(min, value));
 
 function zoomed() { return zoom.s > 1.001; }
-function canZoom() { return !!pdf && !failed && !busy && !ui.book.hidden && ui.orientation.hidden; }
+function canZoom() { return !!pdf && !failed && !isBusy() && !ui.book.hidden && ui.orientation.hidden; }
 
 function stageCenter() {
   const r = ui.stage.getBoundingClientRect();
@@ -673,9 +1038,9 @@ function clearDetail() {
 
 async function renderDetail() {
   cancelDetail();
-  const generation = detailGeneration;
+  const token = detailGeneration;
   ui.layer.style.willChange = '';
-  if (!zoomed() || !pdf || previewPages || busy || failed) { if (!zoomed()) clearDetail(); return; }
+  if (!zoomed() || !pdf || isBusy() || failed) { if (!zoomed()) clearDetail(); return; }
   const view = ui.stage.getBoundingClientRect();
   const dpr = Math.min(devicePixelRatio || 1, CONFIG.maxDetailPixelRatio);
   for (const slot of [ui.left, ui.right]) {
@@ -683,7 +1048,8 @@ async function renderDetail() {
     if (slot.hidden || !(n > 0)) continue;
     try {
       const page = await pdf.getPage(n);
-      if (generation !== detailGeneration) return;
+      if (token !== detailGeneration) return;
+      pdfPagesInUse.add(n);
       const original = page.getViewport({ scale: 1 });
       // Where the PDF page sits inside the slot (object-fit: contain), in slot units.
       const ratio = original.width / original.height;
@@ -702,33 +1068,205 @@ async function renderDetail() {
       let density = scale * dpr; // Device pixels per slot unit.
       const area = (x1 - x0) * (y1 - y0) * density * density;
       if (area > CONFIG.maxDetailPixels) density *= Math.sqrt(CONFIG.maxDetailPixels / area);
-      // Skip if the base image is already sharp enough at this zoom.
-      const img = slot.querySelector('img');
-      if (img && img.naturalWidth && density <= img.naturalWidth / cw * 1.1) { removeDetail(slot); continue; }
+      // Skip if the page image on screen is already sharp enough at this zoom.
+      const base = slot.querySelector('.page-canvas:not([hidden])');
+      if (base && base.width && density <= base.width / cw * 1.1) { removeDetail(slot); continue; }
       const canvas = document.createElement('canvas');
       canvas.className = 'detail';
-      canvas.width = Math.max(1, Math.ceil((x1 - x0) * density));
-      canvas.height = Math.max(1, Math.ceil((y1 - y0) * density));
+      const exactW = (x1 - x0) * density, exactH = (y1 - y0) * density;
+      canvas.width = Math.max(1, Math.round(exactW));
+      canvas.height = Math.max(1, Math.round(exactH));
       const viewport = page.getViewport({
         scale: cw * density / original.width,
         offsetX: -(x0 - ox) * density, offsetY: -(y0 - oy) * density,
       });
-      const task = page.render({ canvasContext: canvas.getContext('2d', { alpha: false }), viewport, background: '#ffffff' });
+      // Fill the canvas exactly (stretch under a pixel), so no partly drawn edge.
+      const fill = [canvas.width / exactW, 0, 0, canvas.height / exactH, 0, 0];
+      const task = page.render({ canvasContext: canvas.getContext('2d', { alpha: false }), viewport, transform: fill, background: '#ffffff' });
       detailTasks.add(task);
       try { await task.promise; } finally { detailTasks.delete(task); }
-      if (generation !== detailGeneration) { canvas.width = canvas.height = 0; return; }
+      if (token !== detailGeneration) { canvas.width = canvas.height = 0; return; }
       Object.assign(canvas.style, {
-        left: `${x0}px`, top: `${y0}px`,
-        width: `${canvas.width / density}px`, height: `${canvas.height / density}px`,
+        left: `${x0}px`, top: `${y0}px`, width: `${x1 - x0}px`, height: `${y1 - y0}px`,
       });
       removeDetail(slot);
-      // Insert right after the image so the gutter shadow stays on top.
-      if (img) img.after(canvas); else slot.prepend(canvas);
+      // Insert right after the page image so the gutter shadow stays on top.
+      const anchor = slot.querySelector('.page-canvas');
+      if (anchor) anchor.after(canvas); else slot.prepend(canvas);
     } catch (error) {
       if (error && error.name === 'RenderingCancelledException') return;
       console.warn('No se pudo ampliar el detalle de la página', error);
     }
   }
+}
+
+/* ---------- Loading the PDF ----------
+ * Hosted: PDF.js asks for byte ranges as it needs them, so the cover appears after
+ * downloading only its own data. Once the pages on screen are ready, the rest of
+ * the book downloads in the background (pages being viewed always go first), so
+ * later page turns need no network at all. Data already fetched for a page is
+ * never downloaded twice. Without range support, the whole file is downloaded. */
+class RangeLoader {
+  constructor(url) {
+    this.url = url;
+    this.length = 0;
+    this.initial = null;
+    this.pieces = [];      // Ranges fetched on demand, reused by the background download.
+    this.urgent = 0;       // On-demand requests in flight; the background download waits.
+    this.waiters = [];
+    this.loaded = 0;
+    this.transport = null;
+    this.keepPieces = true;
+    this.controller = new AbortController();
+  }
+
+  get aborted() { return this.controller.signal.aborted; }
+
+  cancel() {
+    this.controller.abort();
+    this.pieces = [];
+    this.waiters.splice(0).forEach(wake => wake());
+  }
+
+  // Ask for the start and the end of the file at once: PDF.js reads both first.
+  async open() {
+    const size = CONFIG.rangeChunkSize, signal = this.controller.signal;
+    const tailAbort = new AbortController();
+    // A server that ignores this "last bytes" request would send the whole file:
+    // stop it at once, or it would compete with the pages for bandwidth.
+    const tailPromise = fetch(this.url, { headers: { Range: `bytes=-${size * 2}` }, signal: tailAbort.signal })
+      .then(response => { if (response.status !== 206) { tailAbort.abort(); return null; } return response; })
+      .catch(() => null);
+    const head = await fetch(this.url, { headers: { Range: `bytes=0-${size - 1}` }, signal });
+    if (!head.ok) { tailAbort.abort(); throw new Error(`HTTP ${head.status}`); }
+    if (head.status !== 206) { tailAbort.abort(); return { full: head }; }
+    const total = Number((/\/(\d+)\s*$/.exec(head.headers.get('Content-Range') || '') || [])[1]);
+    if (!total) { tailAbort.abort(); throw new Error('Respuesta parcial sin longitud'); }
+    this.length = total;
+    this.initial = new Uint8Array(await head.arrayBuffer());
+    this.loaded = this.initial.length;
+    try {
+      const tail = await tailPromise;
+      const match = tail && tail.status === 206 && /bytes (\d+)-(\d+)\/(\d+)/.exec(tail.headers.get('Content-Range') || '');
+      if (match && Number(match[3]) === total) {
+        this.pieces.push({ begin: Number(match[1]), end: Number(match[2]) + 1, bytes: new Uint8Array(await tail.arrayBuffer()) });
+      }
+    } catch (_) { /* PDF.js will simply request it. */ }
+    return { full: null };
+  }
+
+  copy(begin, end) {
+    for (const p of this.pieces) if (p.begin <= begin && end <= p.end) return p.bytes.slice(begin - p.begin, end - p.begin);
+    return null;
+  }
+
+  async fetchRange(begin, end, priority) {
+    for (let attempt = 0; ; attempt++) {
+      try {
+        const response = await fetch(this.url, { headers: { Range: `bytes=${begin}-${end - 1}` }, signal: this.controller.signal, priority });
+        if (response.status === 200) { // Range ignored this time: keep the whole file.
+          const all = new Uint8Array(await response.arrayBuffer());
+          this.pieces.push({ begin: 0, end: all.length, bytes: all });
+          return all.slice(begin, end);
+        }
+        if (response.status !== 206) throw new Error(`HTTP ${response.status}`);
+        const bytes = new Uint8Array(await response.arrayBuffer());
+        if (bytes.length !== end - begin) throw new Error('Respuesta incompleta');
+        return bytes;
+      } catch (error) {
+        if (this.aborted || attempt >= 4) throw error;
+        await new Promise(resolve => setTimeout(resolve, 400 * 2 ** attempt)); // Flaky network: retry.
+      }
+    }
+  }
+
+  // A range PDF.js needs right now.
+  async request(begin, end) {
+    const have = this.copy(begin, end);
+    if (have) return have;
+    this.urgent++;
+    try {
+      const bytes = await this.fetchRange(begin, end, 'high');
+      // Kept so the background download can skip it; not needed without one.
+      if (this.keepPieces) this.pieces.push({ begin, end, bytes });
+      return bytes.slice(); // PDF.js takes ownership of the data it receives.
+    } finally {
+      if (--this.urgent === 0) this.waiters.splice(0).forEach(wake => wake());
+    }
+  }
+
+  // The rest of the file, in order, pausing whenever pages on screen need data.
+  async stream(onProgress) {
+    let offset = this.initial.length;
+    while (offset < this.length) {
+      while (this.urgent > 0 && !this.aborted) await new Promise(resolve => this.waiters.push(resolve));
+      if (this.aborted) return;
+      let bytes = null;
+      for (const p of this.pieces) if (p.begin <= offset && offset < p.end) { bytes = p.bytes.slice(offset - p.begin); break; }
+      if (!bytes) {
+        let end = Math.min(this.length, offset + CONFIG.backgroundStep);
+        for (const p of this.pieces) if (p.begin > offset && p.begin < end) end = p.begin;
+        bytes = await this.fetchRange(offset, end, 'low');
+      }
+      if (this.aborted) return;
+      this.transport.onDataProgressiveRead(bytes);
+      offset += bytes.length;
+      this.loaded = offset;
+      this.pieces = this.pieces.filter(p => p.end > offset);
+      onProgress(offset / this.length);
+    }
+    this.transport.onDataProgressiveDone();
+    this.pieces = [];
+  }
+}
+
+async function readWithProgress(response, onProgress) {
+  const total = Number(response.headers.get('Content-Length')) || 0;
+  if (!response.body || !total) return new Uint8Array(await response.arrayBuffer());
+  const reader = response.body.getReader(), parts = [];
+  let received = 0;
+  for (;;) {
+    const { done, value } = await reader.read();
+    if (done) break;
+    parts.push(value);
+    received += value.length;
+    onProgress(received / total);
+  }
+  const bytes = new Uint8Array(received);
+  let offset = 0;
+  for (const part of parts) { bytes.set(part, offset); offset += part.length; }
+  return bytes;
+}
+
+function networkFailed(error) {
+  console.error(error);
+  if (failed) return;
+  failed = true;
+  setStatus('Se perdió la conexión mientras se cargaba el libro. Revisa tu internet e intenta de nuevo.', true);
+  setLoadProgress(null);
+  updateControls();
+}
+
+function startBackground() {
+  if (backgroundStarted) return;
+  backgroundStarted = true;
+  // Respect the browser's data saver: then pages are downloaded only when viewed.
+  const saveData = !!(navigator.connection && navigator.connection.saveData);
+  if (!saveData) requestAllPreviews();
+  const l = loader;
+  if (!l) return; // Local file or whole-file download: everything is already here.
+  if (saveData) { l.keepPieces = false; l.pieces = []; return; }
+  setLoadProgress(l.loaded / l.length);
+  l.stream(fraction => { if (loader === l) setLoadProgress(fraction); }).then(() => {
+    if (loader !== l || l.aborted) return;
+    allDataLoaded = true;
+    setLoadProgress(1);
+    pump();
+  }, error => {
+    if (loader !== l || l.aborted) return;
+    console.warn('La descarga en segundo plano se detuvo; las páginas se cargarán al verlas.', error);
+    setLoadProgress(null);
+  });
 }
 
 // A classic script can load from a sibling file even when file:// fetch is blocked.
@@ -738,7 +1276,7 @@ function readLocalData() {
     const script = document.createElement('script');
     script.src = './book-data.js';
     script.onload = () => window.ARTBOOK_DATA ? resolve(window.ARTBOOK_DATA) : reject(new Error('El archivo book-data.js está vacío.'));
-    script.onerror = () => { script.remove(); reject(new Error('No se encontró book-data.js. Verifica los archivos del visor.')); };
+    script.onerror = () => { script.remove(); reject(new Error('No se encontró book-data.js. Ejecuta preparar-libro.py para generarlo.')); };
     document.head.append(script);
   });
 }
@@ -762,68 +1300,143 @@ async function getPdfLibrary() {
   return pdfjs;
 }
 
+// Starts at the same time as PDF.js itself is downloading.
+// reportSize(bytes) is called as soon as the PDF's size is known (0 if never), so
+// the previews can be checked against it before the PDF itself has arrived.
+async function openSource(gen, reportSize) {
+  if (LOCAL) {
+    if (!localData) localData = await readLocalData();
+    const data = decodeBase64(localData.base64);
+    reportSize(data.length);
+    return { data };
+  }
+  const l = new RangeLoader(new URL(CONFIG.pdf, location.href).href);
+  let opened;
+  try {
+    opened = await l.open();
+  } catch (error) {
+    console.warn('Carga por partes no disponible; se usa la carga estándar.', error);
+    reportSize(0);
+    return { url: CONFIG.pdf };
+  }
+  reportSize(opened.full ? Number(opened.full.headers.get('Content-Length')) || 0 : l.length);
+  if (opened.full) {
+    // The server ignored the range request: download the whole file, showing progress.
+    const data = await readWithProgress(opened.full, fraction => {
+      if (gen !== generation) return;
+      // With the cover preview on screen, show progress in the slim bar, not over the art.
+      if (previews && !ui.book.hidden) setLoadProgress(fraction);
+      else setStatus(`Abriendo el libro… ${Math.round(fraction * 100)} %`);
+    });
+    if (gen === generation && previews) setLoadProgress(1);
+    return { data };
+  }
+  return { loader: l };
+}
+
 // Local PDFs are read from embedded bytes; never fetch file://.
 // On GitHub Pages the URL is relative, so project subdirectories work too.
 async function openBook() {
-  busy = true; failed = false; ++preloadGeneration;
+  const gen = ++generation;
+  opening = true; failed = false;
   clearTimeout(resizeTimer); resizePending = false;
-  previewTarget = pendingSeek = activeTarget = null;
+  previewTarget = pendingSeek = null;
+  animating = false; animTarget = null; queued = 0;
   clearTimeout(tapTimer);
   resetZoom(false);
+  hideScrub();
   clearDownload();
+  if (loader) loader.cancel();
+  loader = null; allDataLoaded = false; backgroundStarted = false;
+  setLoadProgress(null);
+  for (const job of jobs.values()) {
+    if (job.task) job.task.cancel();
+    if (job.canvas) job.canvas.width = job.canvas.height = 0;
+  }
+  for (const thumb of thumbs.values()) if (thumb.close) thumb.close();
+  jobs.clear(); thumbs.clear(); brokenPages.clear(); pdfPagesInUse.clear();
+  previews = null; previewsAllRequested = false; previewRequests.clear();
+  running = 0;
   ui.progress.disabled = true;
   setStatus('Abriendo el libro…');
   ui.book.hidden = true;
-  for (const el of [ui.left, ui.right, ui.front, ui.back]) el.replaceChildren();
-  for (const entry of cache.values()) if (entry.url) URL.revokeObjectURL(entry.url);
-  cache.clear();
+  for (const el of pageElements()) {
+    el.replaceChildren();
+    el.dataset.page = '';
+    el.classList.remove('loading', 'broken');
+  }
   const oldDocument = pdf;
-  pdf = null; previewPages = null; spreads = []; current = 0;
+  pdf = null; spreads = []; current = 0;
   ui.label.textContent = 'Abriendo el libro…'; ui.progress.value = '0';
   ui.progress.style.setProperty('--fill', '0%');
   updateControls();
   updateOrientation();
   try {
-    if (oldDocument && oldDocument.destroy) await oldDocument.destroy();
-    if (LOCAL && !localData) localData = await readLocalData();
-
-    if (LOCAL && localData.preview && localData.preview.pages.length) {
-      // Offline sample: exact pre-rendered pages from the bundled PDF.
-      previewPages = localData.preview.pages;
-      pdf = { numPages: previewPages.length };
-      pageRatio = localData.preview.width / localData.preview.height;
+    if (oldDocument) await oldDocument.destroy();
+    // The PDF, PDF.js and the previews all start downloading at the same time.
+    let reportSize;
+    const sizePromise = new Promise(resolve => { reportSize = resolve; });
+    const sourcePromise = openSource(gen, reportSize);
+    sourcePromise.catch(() => reportSize(0)); // Reported below, after PDF.js loads.
+    showEarlyPreview(gen, loadPreviewManifest(), sizePromise);
+    const pdfjs = await getPdfLibrary();
+    const source = await sourcePromise;
+    if (gen !== generation) { if (source.loader) source.loader.cancel(); return; }
+    const params = {
+      cMapUrl: `${CONFIG.pdfjsBase}cmaps/`, cMapPacked: true,
+      standardFontDataUrl: `${CONFIG.pdfjsBase}standard_fonts/`,
+      isEvalSupported: false,
+      rangeChunkSize: CONFIG.rangeChunkSize,
+    };
+    if (source.loader) {
+      const l = source.loader;
+      const transport = new pdfjs.PDFDataRangeTransport(l.length, l.initial.slice());
+      transport.requestDataRange = (begin, end) => {
+        l.request(begin, end).then(bytes => {
+          if (loader !== l) return;
+          try { transport.onDataRange(begin, bytes); } catch (_) { /* Request no longer pending. */ }
+        }, error => { if (loader === l && !l.aborted) networkFailed(error); });
+      };
+      l.transport = transport;
+      loader = l;
+      Object.assign(params, { range: transport, disableAutoFetch: true });
+    } else if (source.data) {
+      allDataLoaded = true;
+      params.data = source.data;
     } else {
-      const pdfjs = await getPdfLibrary();
-      // Hosted: fetch only the byte ranges of the pages being viewed, instead of the
-      // whole book up front (GitHub Pages supports HTTP range requests). Without
-      // range support PDF.js falls back to downloading the whole file.
-      const source = LOCAL
-        ? { data: decodeBase64(localData.base64) }
-        : { url: CONFIG.pdf, disableAutoFetch: true, disableStream: true };
-      pdf = await pdfjs.getDocument({
-        ...source,
-        cMapUrl: `${CONFIG.pdfjsBase}cmaps/`, cMapPacked: true,
-        standardFontDataUrl: `${CONFIG.pdfjsBase}standard_fonts/`,
-        isEvalSupported: false,
-      }).promise;
-      const firstPage = await pdf.getPage(1);
-      const viewport = firstPage.getViewport({ scale: 1 });
-      pageRatio = viewport.width / viewport.height;
+      Object.assign(params, { url: source.url });
+    }
+    const doc = await pdfjs.getDocument(params).promise;
+    if (gen !== generation) { doc.destroy(); return; }
+    pdf = doc;
+    const firstPage = await pdf.getPage(1);
+    const viewport = firstPage.getViewport({ scale: 1 });
+    pageRatio = viewport.width / viewport.height;
+    if (previews && previews.pages !== pdf.numPages) {
+      // Same file size but a different book: never show the wrong previews.
+      previews = null;
+      for (const thumb of thumbs.values()) if (thumb.close) thumb.close();
+      thumbs.clear();
     }
     spreads = buildSpreads(pdf.numPages);
-    const size = fitBook();
-    const images = await loadImages([1], size);
-    showSpread(spreads[0], images);
+    fitBook();
+    opening = false;
+    // The book appears right away; the cover sharpens in as soon as it is rendered.
+    showSpread(spreads[0]);
     prepareDownload();
     setStatus('');
   } catch (error) {
+    if (gen !== generation) return;
     console.error(error);
     failed = true;
     setStatus(error.message && /^(No se|El archivo|Los datos)/.test(error.message) ? error.message : 'No se pudo abrir el PDF. Verifica que el archivo exista y que sea un PDF válido.', true);
     ui.label.textContent = 'Libro no disponible';
   } finally {
-    busy = false; updateOrientation(); updateControls();
-    settleNavigation();
+    if (gen === generation) {
+      opening = false;
+      updateOrientation(); updateControls();
+      settleNavigation();
+    }
   }
 }
 
@@ -850,4 +1463,5 @@ function prepareDownload() {
 }
 
 document.documentElement.style.setProperty('--turn-time', `${CONFIG.turnMs}ms`);
+updateFullscreenButton();
 openBook();
