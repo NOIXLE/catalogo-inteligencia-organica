@@ -794,9 +794,12 @@ async function openBook() {
       pageRatio = localData.preview.width / localData.preview.height;
     } else {
       const pdfjs = await getPdfLibrary();
+      // Hosted: fetch only the byte ranges of the pages being viewed, instead of the
+      // whole book up front (GitHub Pages supports HTTP range requests). Without
+      // range support PDF.js falls back to downloading the whole file.
       const source = LOCAL
         ? { data: decodeBase64(localData.base64) }
-        : { url: CONFIG.pdf };
+        : { url: CONFIG.pdf, disableAutoFetch: true, disableStream: true };
       pdf = await pdfjs.getDocument({
         ...source,
         cMapUrl: `${CONFIG.pdfjsBase}cmaps/`, cMapPacked: true,

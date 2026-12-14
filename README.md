@@ -1,22 +1,22 @@
 # Visor de libro de arte
 
-Visor estático en español latinoamericano. Sin servidor local, framework ni compilación. Incluye un PDF de muestra de seis páginas.
+Visor estático en español latinoamericano. Sin servidor local, framework ni compilación.
 
-## Publicar en GitHub Pages
+## Actualizar el libro (cada vez que exportes desde Canva)
 
-1. Sustituye `artbook.pdf` por tu PDF, conservando el nombre.
-2. Sube `index.html`, `style.css`, `app.js` y `artbook.pdf` al repositorio.
-3. Activa GitHub Pages (Settings > Pages > Deploy from a branch).
+1. Instala la dependencia una sola vez: `python -m pip install pikepdf` (en Windows: `py -m pip install pikepdf`).
+2. Exporta el PDF desde Canva y ejecuta en esta carpeta: `python preparar-libro.py ruta/al/export.pdf` (o, si ya reemplazaste `artbook.pdf`, solo `python preparar-libro.py`).
+3. Sube los cambios (`artbook.pdf`) al repositorio. GitHub Pages se actualiza solo.
 
-El sitio carga el PDF automáticamente. No hay controles para cargar o cambiar archivos. El botón **Descargar PDF** descarga el PDF original de la ruta configurada. PDF.js se carga desde un CDN, por lo que se requiere conexión a internet para renderizar el PDF publicado. No se necesita un backend.
+**Este paso es importante:** Canva incrusta la misma imagen una vez por cada página donde aparece. El script guarda una sola copia de cada imagen idéntica, sin recomprimir ni modificar los bytes de ninguna imagen, por lo que no se pierde calidad. Con este libro, el PDF pasó de 40 MB a 13 MB. Sin el script, GitHub rechazará el archivo cuando el libro crezca (límite de 100 MB por archivo).
+
+El sitio carga el PDF automáticamente y descarga solo las partes de las páginas que se están viendo, en lugar del libro completo al abrirlo. No hay controles para cargar o cambiar archivos. El botón **Descargar PDF** descarga el PDF completo. PDF.js se carga desde un CDN, por lo que se requiere conexión a internet. No se necesita un backend.
 
 ## Abrir directamente en tu computadora
 
-Extrae todos los archivos en una carpeta y abre `index.html`. La muestra incluida funciona sin internet, gracias a sus páginas prerenderizadas en `book-data.js`.
+Los navegadores bloquean el acceso a un PDF vecino mediante `file://`. Por eso el modo local usa `book-data.js`, una copia del PDF que `preparar-libro.py` genera junto con `artbook.pdf`. Después de ejecutar el script, abre `index.html` directamente. Se necesita internet para cargar PDF.js.
 
-Si cambias `artbook.pdf`, actualiza también la copia local para que ambos modos muestren y descarguen el mismo libro. El archivo `preparar-libro.py` es una utilidad opcional para el propietario del sitio: abre una terminal en la carpeta y ejecuta `python preparar-libro.py` (o `py preparar-libro.py` en Windows si corresponde). Genera `book-data.js` automáticamente, sin servidor ni dependencias adicionales. Solo hace falta realizar este paso al cambiar el PDF para la apertura local. No es necesario subir la utilidad ni `book-data.js` a GitHub Pages. La nueva copia local usa PDF.js desde internet para renderizar sus páginas.
-
-Los navegadores bloquean normalmente el acceso automático a un PDF vecino mediante `file://`. Por ello, el modo local usa `book-data.js`, con los bytes originales del PDF. Su botón de descarga guarda esos mismos bytes. El modo publicado usa únicamente `artbook.pdf`. No confundas las dos copias si cambias el libro.
+`book-data.js` **no se sube a GitHub** (está en `.gitignore`): el sitio publicado no lo usa, y como es una copia del PDF un 33 % más grande, duplicaría el peso del repositorio cada vez que cambias el libro. Si clonas el repositorio en otra computadora, ejecuta `python preparar-libro.py` para generarlo.
 
 ## Controles
 
