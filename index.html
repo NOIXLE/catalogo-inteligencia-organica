@@ -16,14 +16,17 @@
         <span id="status-text">Abriendo el libro…</span>
         <button class="retry" id="retry" type="button" hidden>Intentar de nuevo</button>
       </div>
-      <div class="book" id="book" hidden>
-        <div id="left-page" class="page slot left" hidden></div>
-        <div id="right-page" class="page slot right" hidden></div>
-        <div id="leaf" class="leaf" aria-hidden="true" hidden>
-          <div id="leaf-front" class="page face front"></div>
-          <div id="leaf-back" class="page face back"></div>
+      <div class="zoom-layer" id="zoom-layer">
+        <div class="book" id="book" hidden>
+          <div id="left-page" class="page slot left" hidden></div>
+          <div id="right-page" class="page slot right" hidden></div>
+          <div id="leaf" class="leaf" aria-hidden="true" hidden>
+            <div id="leaf-front" class="page face front"></div>
+            <div id="leaf-back" class="page face back"></div>
+          </div>
         </div>
       </div>
+      <div class="zoom-badge" id="zoom-badge" aria-hidden="true"></div>
     </section>
     <nav class="controls" aria-label="Navegación del libro">
       <button id="prev" class="nav-button" type="button" aria-label="Página anterior" title="Anterior (flecha izquierda)" disabled>
@@ -36,6 +39,14 @@
       <button id="next" class="nav-button" type="button" aria-label="Página siguiente" title="Siguiente (flecha derecha)" disabled>
         <svg viewBox="0 0 24 24" fill="none" aria-hidden="true"><path d="m9.5 5.5 6.5 6.5-6.5 6.5"/></svg>
       </button>
+      <div class="zoom-controls" role="group" aria-label="Zoom">
+        <button id="zoom-out" class="zoom-button" type="button" aria-label="Alejar" title="Alejar (−)" disabled>
+          <svg viewBox="0 0 24 24" fill="none" aria-hidden="true"><path d="M6 12h12"/></svg>
+        </button>
+        <button id="zoom-in" class="zoom-button" type="button" aria-label="Acercar" title="Acercar (+) · También: pellizcar, rueda del ratón o doble toque" disabled>
+          <svg viewBox="0 0 24 24" fill="none" aria-hidden="true"><path d="M6 12h12M12 6v12"/></svg>
+        </button>
+      </div>
       <a id="download-pdf" class="download-button" aria-disabled="true" aria-label="Descargar PDF" title="Descargar el libro en PDF">
         <svg viewBox="0 0 24 24" fill="none" aria-hidden="true"><path d="M12 3v12m-5-5 5 5 5-5M4 16v4a1 1 0 0 0 1 1h14a1 1 0 0 0 1-1v-4"/></svg>
         <span>Descargar PDF</span>

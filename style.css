@@ -26,8 +26,22 @@ button:focus-visible, a:focus-visible, input:focus-visible { outline: 2px solid 
 .stage {
   position: relative; display: flex; align-items: center; justify-content: center;
   min-width: 0; min-height: 0; overflow: hidden;
-  touch-action: pan-y;
+  /* All touch gestures (swipe, pinch, pan, double tap) are handled in app.js. */
+  touch-action: none;
 }
+/* Zoom and pan are applied here, so the page-turn transform on .book is untouched. */
+.zoom-layer { position: relative; flex: 0 0 auto; transform-origin: 50% 50%; }
+.stage.zoomed, .stage.zoomed .slot { cursor: grab; }
+.stage.panning, .stage.panning .slot { cursor: grabbing; }
+/* Sharp re-render of the visible region, drawn over the base page image. */
+.page .detail { position: absolute; display: block; pointer-events: none; }
+.zoom-badge {
+  position: absolute; top: 10px; left: 50%; z-index: 6; transform: translateX(-50%);
+  padding: 5px 11px; border-radius: 14px; background: rgba(25,25,27,.82); color: var(--text);
+  font-size: 12px; font-variant-numeric: tabular-nums; letter-spacing: .03em;
+  opacity: 0; transition: opacity 220ms; pointer-events: none;
+}
+.zoom-badge.visible { opacity: 1; }
 .book {
   --page-width: 300px; --page-height: 400px; --shift: 0px;
   position: relative; flex: 0 0 auto;
@@ -75,7 +89,7 @@ button:focus-visible, a:focus-visible, input:focus-visible { outline: 2px solid 
 @keyframes moving-shadow { 0%, 100% { opacity: 0; } 45%, 65% { opacity: 1; } }
 /* Native range control: mouse, touch and keyboard, without another library. */
 .controls {
-  display: grid; grid-template-columns: 44px minmax(0, 1fr) 44px auto;
+  display: grid; grid-template-columns: 44px minmax(0, 1fr) 44px auto auto;
   align-items: center; gap: 16px; min-height: 48px;
   width: 100%; max-width: 920px; margin-inline: auto;
 }
@@ -90,6 +104,16 @@ button:focus-visible, a:focus-visible, input:focus-visible { outline: 2px solid 
 .nav-button svg, .download-button svg { width: 21px; height: 21px; stroke: currentColor; stroke-width: 1.65; stroke-linecap: round; stroke-linejoin: round; flex-shrink: 0; }
 .download-button { gap: 8px; padding: 0 14px; border-radius: 24px; text-decoration: none; font-size: 12px; white-space: nowrap; }
 .download-button[aria-disabled="true"] { pointer-events: none; }
+.zoom-controls { display: inline-flex; height: 44px; border: 1px solid var(--line); border-radius: 24px; overflow: hidden; }
+.zoom-button {
+  width: 42px; height: 100%; display: inline-flex; align-items: center; justify-content: center;
+  padding: 0; border: 0; background: transparent; cursor: pointer; transition: background 160ms, opacity 160ms;
+}
+.zoom-button + .zoom-button { border-left: 1px solid var(--line); }
+.zoom-button:not(:disabled):hover { background: #38383b; }
+.zoom-button:disabled { opacity: .28; cursor: default; }
+.zoom-button:focus-visible { outline-offset: -3px; }
+.zoom-button svg { width: 19px; height: 19px; stroke: currentColor; stroke-width: 1.65; stroke-linecap: round; }
 .position { min-width: 0; display: grid; gap: 0; text-align: center; }
 #page-label { color: var(--muted); font-size: 11px; letter-spacing: .045em; font-variant-numeric: tabular-nums; white-space: nowrap; overflow: hidden; text-overflow: ellipsis; }
 .progress {
@@ -106,8 +130,10 @@ button:focus-visible, a:focus-visible, input:focus-visible { outline: 2px solid 
 .progress:active::-webkit-slider-thumb { box-shadow: 0 0 0 7px rgba(213,209,200,.2); }
 .progress:active::-moz-range-thumb { box-shadow: 0 0 0 7px rgba(213,209,200,.2); }
 @media (max-width: 580px), (max-height: 520px) {
-  .controls { grid-template-columns: 40px minmax(0, 1fr) 40px 40px; gap: 12px; }
+  .controls { grid-template-columns: 40px minmax(0, 1fr) 40px auto 40px; gap: 10px; }
   .nav-button, .download-button { width: 40px; height: 40px; padding: 0; }
+  .zoom-controls { height: 40px; }
+  .zoom-button { width: 36px; }
   .download-button span { display: none; }
 }
 .status { position: absolute; inset: 0; display: flex; flex-direction: column; gap: 14px; align-items: center; justify-content: center; padding: 24px; text-align: center; color: var(--muted); font-size: 14px; }
